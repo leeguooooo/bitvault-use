@@ -116,6 +116,17 @@ pub struct SetFields {
     pub custom: Vec<String>,
 }
 
+// Match the original text so URL normalization cannot discard a path or whitespace.
+static MOBILE_APP_URI: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+        r"\A(?:",
+        r"(?i-u:iosapp)://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*",
+        r"|(?i-u:androidapp)://[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+",
+        r")\z",
+    )).expect("valid mobile app URI pattern")
+    });
+
 fn validate_uri(uri: &str, mode: Option<MatchMode>) -> anyhow::Result<()> {
     if mode == Some(MatchMode::Regex) {
         anyhow::ensure!(
@@ -123,15 +134,18 @@ fn validate_uri(uri: &str, mode: Option<MatchMode>) -> anyhow::Result<()> {
             "invalid URI regular expression"
         );
     } else {
-        let valid = url::Url::parse(uri).is_ok_and(|u| {
-            u.host_str().is_some()
-                && matches!(u.scheme(), "https" | "http")
-                && u.username().is_empty()
-                && u.password().is_none()
+        let valid = url::Url::parse(uri).is_ok_and(|u| match u.scheme() {
+            "http" | "https" => {
+                u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            }
+            "iosapp" | "androidapp" => MOBILE_APP_URI.is_match(uri),
+            _ => false,
         });
         anyhow::ensure!(
             valid,
-            "URI must be an http(s) URL without embedded credentials"
+            "URI must be an http(s) URL without embedded credentials, an iosapp:// bundle ID, or an androidapp:// package name"
         );
     }
     Ok(())
@@ -561,6 +575,34 @@ pub fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validate_mobile_app_uri_metadata() {
+        for uri in [
+            "iosapp://com.Example.my-app",
+            "androidapp://com.example.my_app",
+            "https://example.test/login?context=demo",
+        ] {
+            assert!(validate_uri(uri, None).is_ok(), "{uri}");
+        }
+        for uri in [
+            "iosapp://",
+            "iosapp://com..example",
+            "iosapp://com.example/",
+            "iosapp://com.example:80",
+            "iosapp://name@com.example",
+            "iosapp://com.example?query",
+            "iosapp://com.example#fragment",
+            "androidapp://com.example/../",
+            "androidapp://com.exa\nmple",
+            "androidapp://com.bad-part",
+            "androidapp://com.3invalid",
+            "file://example.test",
+            "https://name@example.test",
+        ] {
+            assert!(validate_uri(uri, None).is_err(), "{uri}");
+        }
+    }
+
     fn fixture() -> (rbw::db::Entry, DecryptedCipher) {
         let uri = rbw::db::Uri {
             uri: "enc:old-uri".into(),
