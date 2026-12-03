@@ -26,6 +26,16 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        id: rust
+        # Runners on the build Mac share ~/.rustup; a concurrent install can fail once there.
+        continue-on-error: ${{ vars.USE_HOSTED_RUNNERS != 'true' }}
+        with:
+          toolchain: stable
+          components: rustfmt
+      - if: steps.rust.outcome == 'failure'
+        run: sleep 30
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        if: steps.rust.outcome == 'failure'
         with:
           toolchain: stable
           components: rustfmt
