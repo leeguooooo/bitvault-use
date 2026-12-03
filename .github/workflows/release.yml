@@ -1,4 +1,6 @@
 name: release
+# Runners: the self-hosted `build` Mac (Apple Silicon) by default; set the repository variable
+# USE_HOSTED_RUNNERS=true to go back to GitHub-hosted runners.
 on:
   push:
     tags: ["v*"]
@@ -12,28 +14,33 @@ permissions:
 jobs:
   build:
     name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'build' && fromJSON('["self-hosted","build"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+        # Self-hosted: only aarch64-apple-darwin, on the build Mac. Intel macOS and Linux binaries need
+        # GitHub-hosted runners and are built only with USE_HOSTED_RUNNERS=true.
+        include: ${{ fromJSON(vars.USE_HOSTED_RUNNERS == 'true' && '[{"os":"macos-15","target":"aarch64-apple-darwin"},{"os":"macos-15-intel","target":"x86_64-apple-darwin"},{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"}]' || '[{"os":"build","target":"aarch64-apple-darwin"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        id: rust
+        # Runners on the build Mac share ~/.rustup; a concurrent install can fail once there.
+        continue-on-error: ${{ vars.USE_HOSTED_RUNNERS != 'true' }}
+        with:
+          toolchain: stable
+          components: rustfmt
+      - if: steps.rust.outcome == 'failure'
+        run: sleep 30
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        if: steps.rust.outcome == 'failure'
         with:
           toolchain: stable
           components: rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: vars.USE_HOSTED_RUNNERS == 'true'
       - name: Verify tag and manifest agree
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -111,7 +118,15 @@ jobs:
           else
             shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           fi
+      # Self-hosted: hand the bundle to the publish job through the build Mac's disk (artifact
+      # storage is unavailable); upload/download-artifact only on GitHub-hosted runners.
+      - name: Local hand-off (self-hosted)
+        if: ${{ vars.USE_HOSTED_RUNNERS != 'true' }}
+        run: |
+          d="$HOME/.ci-artifacts/bitwarden-use/$GITHUB_RUN_ID"
+          mkdir -p "$d" && cp bitwarden-use-*.tar.gz bitwarden-use-*.tar.gz.sha256 "$d/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: vars.USE_HOSTED_RUNNERS == 'true'
         with:
           name: ${{ matrix.target }}
           path: |
@@ -119,19 +134,28 @@ jobs:
             bitwarden-use-*.tar.gz.sha256
   publish:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.USE_HOSTED_RUNNERS == 'true' && 'ubuntu-24.04' || fromJSON('["self-hosted","build"]') }}
     permissions:
       contents: write
     steps:
+      - name: Take the local hand-off (self-hosted)
+        if: ${{ vars.USE_HOSTED_RUNNERS != 'true' }}
+        run: |
+          d="$HOME/.ci-artifacts/bitwarden-use/$GITHUB_RUN_ID"
+          rm -rf release && mkdir -p release && cp "$d"/* release/
+          rm -rf "$d"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.USE_HOSTED_RUNNERS == 'true'
         with:
           path: release
           merge-multiple: true
       - name: Verify complete release
         run: |
-          test "$(find release -name '*.tar.gz' | wc -l)" -eq 4
+          # 4 platforms on GitHub-hosted runners, aarch64-apple-darwin alone on the build Mac.
+          test "$(find release -name '*.tar.gz' | wc -l)" -eq "${{ vars.USE_HOSTED_RUNNERS == 'true' && 4 || 1 }}"
           cd release
-          for checksum in *.sha256; do sha256sum -c "$checksum"; done
+          if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          for checksum in *.sha256; do $sum -c "$checksum"; done
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
